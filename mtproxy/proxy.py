@@ -1,11 +1,15 @@
-"""mtproxy core: a multithreaded HTTP/HTTPS forward proxy (Steps 2-3)."""
+"""mtproxy core: a multithreaded HTTP/HTTPS forward proxy (Steps 2-4)."""
 import argparse
 import logging
 import os
 import select
 import socket
 import threading
+import time
+from logging.handlers import RotatingFileHandler
 from urllib.parse import urlsplit
+
+from mtproxy.stats import Stats
 
 log = logging.getLogger("mtproxy")
 
@@ -17,7 +21,7 @@ HOP_BY_HOP = {"connection", "proxy-connection", "keep-alive",
               "te", "trailers", "upgrade"}
 REASONS = {400: "Bad Request", 403: "Forbidden", 413: "Payload Too Large",
            501: "Not Implemented", 502: "Bad Gateway",
-           504: "Gateway Timeout"}
+           503: "Service Unavailable", 504: "Gateway Timeout"}
 
 
 class HttpError(Exception):
@@ -38,6 +42,22 @@ def send_error(sock, status, message):
             "Connection: close\r\n\r\n").encode()
     try:
         sock.sendall(head + body)
+    except OSError:
+        pass
+
+
+def close_politely(sock, wait=2.0):
+    """Say goodbye (FIN), then wait for the client to hang up.
+
+    Closing a socket that still has unread data resets the connection, and
+    the client can lose our reply (seen on Windows as WinError 10054).
+    """
+    try:
+        sock.shutdown(socket.SHUT_WR)
+        sock.settimeout(1.0)
+        end = time.time() + wait
+        while time.time() < end and sock.recv(BUF):
+            pass
     except OSError:
         pass
 
@@ -144,14 +164,39 @@ def parse_status(chunk):
         return 0
 
 
+def setup_logging(log_file=None, level=logging.INFO):
+    """Log to the screen and (optionally) to a rotating file."""
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    log.setLevel(level)
+    log.propagate = False
+    for handler in list(log.handlers):
+        handler.close()
+        log.removeHandler(handler)
+    console = logging.StreamHandler()
+    console.setFormatter(fmt)
+    log.addHandler(console)
+    if log_file:
+        folder = os.path.dirname(os.path.abspath(log_file))
+        os.makedirs(folder, exist_ok=True)
+        file_handler = RotatingFileHandler(log_file, maxBytes=1_000_000,
+                                           backupCount=3, encoding="utf-8")
+        file_handler.setFormatter(fmt)
+        log.addHandler(file_handler)
+
+
 class ProxyServer:
     def __init__(self, host="127.0.0.1", port=8080, timeout=10.0,
-                 connect_ports=(443,), tunnel_idle=120.0):
+                 connect_ports=(443,), tunnel_idle=120.0,
+                 max_clients=200, stats=None):
         self.host = host
         self.port = port
         self.timeout = timeout
         self.connect_ports = set(connect_ports)
         self.tunnel_idle = tunnel_idle
+        self.max_clients = max_clients
+        self.stats = stats or Stats()
+        self._slots = threading.BoundedSemaphore(max_clients)
+        self._reject_slots = threading.BoundedSemaphore(50)
         self._sock = None
         self._stop = threading.Event()
 
@@ -176,14 +221,43 @@ class ProxyServer:
                 continue
             except OSError:
                 break
-            threading.Thread(target=self._handle, args=(client, addr),
+            if not self._slots.acquire(blocking=False):
+                self.stats.reject()
+                log.warning("%s -> 503 too many connections (limit %s)",
+                            addr[0], self.max_clients)
+                if self._reject_slots.acquire(blocking=False):
+                    threading.Thread(target=self._reject, args=(client,),
+                                     daemon=True).start()
+                else:
+                    client.close()
+                continue
+            threading.Thread(target=self._serve, args=(client, addr),
                              daemon=True).start()
         self._sock.close()
 
     def shutdown(self):
         self._stop.set()
 
+    def _reject(self, client):
+        """Tell a client we are busy, without using one of the real slots."""
+        try:
+            client.settimeout(1.0)
+            send_error(client, 503, "The proxy is busy, try again soon")
+            close_politely(client)
+        finally:
+            client.close()
+            self._reject_slots.release()
+
+    def _serve(self, client, addr):
+        self.stats.opened()
+        try:
+            self._handle(client, addr)
+        finally:
+            self.stats.closed()
+            self._slots.release()
+
     def _handle(self, client, addr):
+        kind, shown = "HTTP", "-"
         with client:
             client.settimeout(self.timeout)
             try:
@@ -191,18 +265,30 @@ class ProxyServer:
                 if data is None:
                     return
                 method, target, _version, headers, rest = parse_head(data)
+                shown = target
                 if method == "CONNECT":
-                    self._connect(client, addr, target, rest)
+                    kind = "HTTPS"
+                    host, port, up, down = self._connect(client, target, rest)
+                    log.info("%s CONNECT %s:%s -> tunnel closed "
+                             "(%s bytes up, %s down)",
+                             addr[0], host, port, up, down)
+                    self.stats.record(kind, f"{host}:{port}", 200,
+                                      up, down, addr[0])
                     return
                 host, port, path = split_target(target)
+                shown = f"{host}:{port}{path}"
                 body = read_body(client, headers, rest)
-                status = self._forward(client, method, host, port,
-                                       path, headers, body)
+                status, down = self._forward(client, method, host, port,
+                                             path, headers, body)
                 log.info("%s %s http://%s:%s%s -> %s",
                          addr[0], method, host, port, path, status)
+                self.stats.record(kind, shown, status, len(body), down,
+                                  addr[0])
             except HttpError as err:
                 log.warning("%s -> %s %s", addr[0], err.status, err.message)
+                self.stats.record(kind, shown, err.status, 0, 0, addr[0])
                 send_error(client, err.status, err.message)
+                close_politely(client)
             except OSError as err:
                 log.debug("%s connection problem: %r", addr[0], err)
 
@@ -216,7 +302,7 @@ class ProxyServer:
             raise HttpError(502, f"Cannot reach {host}:{port} "
                                  f"({err.__class__.__name__})")
 
-    def _connect(self, client, addr, target, rest):
+    def _connect(self, client, target, rest):
         """HTTPS: open a blind tunnel. We never look inside it."""
         host, port = split_connect_target(target)
         if port not in self.connect_ports:
@@ -226,8 +312,7 @@ class ProxyServer:
             if rest:
                 origin.sendall(rest)
             up, down = self._tunnel(client, origin)
-        log.info("%s CONNECT %s:%s -> tunnel closed (%s bytes up, %s down)",
-                 addr[0], host, port, up, down)
+        return host, port, up, down
 
     def _tunnel(self, client, origin):
         """Copy bytes both ways until both sides are done or idle too long."""
@@ -258,6 +343,7 @@ class ProxyServer:
             origin.sendall(build_request(method, host, port, path,
                                          headers, body))
             status = None
+            down = 0
             try:
                 while True:
                     chunk = origin.recv(BUF)
@@ -266,13 +352,14 @@ class ProxyServer:
                     if status is None:
                         status = parse_status(chunk)
                     client.sendall(chunk)
+                    down += len(chunk)
             except TimeoutError:
                 if status is None:
                     raise HttpError(504, f"{host}:{port} did not answer in time")
             if status is None:
                 raise HttpError(502, "The server closed the connection "
                                      "without a response")
-            return status
+            return status, down
 
 
 def main():
@@ -282,14 +369,20 @@ def main():
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--connect-ports", default="443",
                         help="ports allowed for HTTPS tunnels, e.g. 443,8443")
+    parser.add_argument("--max-clients", type=int, default=200,
+                        help="most connections served at the same time")
+    parser.add_argument("--tunnel-idle", type=float, default=120.0,
+                        help="seconds of silence before an HTTPS tunnel closes")
+    parser.add_argument("--log-file", default=os.path.join("logs", "proxy.log"),
+                        help="log file (use an empty string for no file)")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
+    setup_logging(args.log_file)
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         log.warning("Listening on %s: other devices can use this proxy!",
                     args.host)
     ports = {int(p) for p in args.connect_ports.split(",") if p.strip()}
-    server = ProxyServer(args.host, args.port, args.timeout, ports)
+    server = ProxyServer(args.host, args.port, args.timeout, ports,
+                         args.tunnel_idle, args.max_clients)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
