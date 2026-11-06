@@ -1,4 +1,4 @@
-"""mtproxy core: a multithreaded HTTP/HTTPS forward proxy (Steps 2-4)."""
+"""mtproxy core: a multithreaded HTTP/HTTPS forward proxy (Steps 2-5)."""
 import argparse
 import logging
 import os
@@ -9,6 +9,8 @@ import time
 from logging.handlers import RotatingFileHandler
 from urllib.parse import urlsplit
 
+from mtproxy.blocklist import Blocklist
+from mtproxy.guard import is_public, resolve
 from mtproxy.stats import Stats
 
 log = logging.getLogger("mtproxy")
@@ -187,7 +189,8 @@ def setup_logging(log_file=None, level=logging.INFO):
 class ProxyServer:
     def __init__(self, host="127.0.0.1", port=8080, timeout=10.0,
                  connect_ports=(443,), tunnel_idle=120.0,
-                 max_clients=200, stats=None):
+                 max_clients=200, stats=None, blocklist=None,
+                 allow_private=False):
         self.host = host
         self.port = port
         self.timeout = timeout
@@ -195,6 +198,8 @@ class ProxyServer:
         self.tunnel_idle = tunnel_idle
         self.max_clients = max_clients
         self.stats = stats or Stats()
+        self.blocklist = blocklist or Blocklist()
+        self.allow_private = allow_private
         self._slots = threading.BoundedSemaphore(max_clients)
         self._reject_slots = threading.BoundedSemaphore(50)
         self._sock = None
@@ -293,14 +298,29 @@ class ProxyServer:
                 log.debug("%s connection problem: %r", addr[0], err)
 
     def _open_origin(self, host, port):
+        if self.blocklist.is_blocked(host):
+            raise HttpError(403, f"{host} is on the proxy blocklist")
         try:
-            return socket.create_connection((host, port),
-                                            timeout=self.timeout)
-        except TimeoutError:
-            raise HttpError(504, f"Timed out connecting to {host}:{port}")
+            addresses = resolve(host, port)
         except OSError as err:
             raise HttpError(502, f"Cannot reach {host}:{port} "
                                  f"({err.__class__.__name__})")
+        if not self.allow_private and not all(is_public(a) for a in addresses):
+            raise HttpError(403, f"{host} is a private or local address, "
+                                 "blocked for safety")
+        # Connect to the addresses we just checked, not to the name again,
+        # so a lying DNS server cannot swap in a private address later.
+        last_error = None
+        for address in addresses[:3]:
+            try:
+                return socket.create_connection((address, port),
+                                                timeout=self.timeout)
+            except OSError as err:
+                last_error = err
+        if isinstance(last_error, TimeoutError):
+            raise HttpError(504, f"Timed out connecting to {host}:{port}")
+        raise HttpError(502, f"Cannot reach {host}:{port} "
+                             f"({last_error.__class__.__name__})")
 
     def _connect(self, client, target, rest):
         """HTTPS: open a blind tunnel. We never look inside it."""
@@ -375,14 +395,27 @@ def main():
                         help="seconds of silence before an HTTPS tunnel closes")
     parser.add_argument("--log-file", default=os.path.join("logs", "proxy.log"),
                         help="log file (use an empty string for no file)")
+    parser.add_argument("--blocklist", default="blocklist.txt",
+                        help="text file with one blocked site per line")
+    parser.add_argument("--allow-private", action="store_true",
+                        help="allow private/local addresses (risky)")
     args = parser.parse_args()
     setup_logging(args.log_file)
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         log.warning("Listening on %s: other devices can use this proxy!",
                     args.host)
     ports = {int(p) for p in args.connect_ports.split(",") if p.strip()}
+    if os.path.exists(args.blocklist):
+        blocklist = Blocklist.from_file(args.blocklist)
+    else:
+        blocklist = Blocklist()
+    log.info("Blocklist: %s entries (%s)", len(blocklist.names()),
+             args.blocklist)
+    if args.allow_private:
+        log.warning("Private and local addresses are ALLOWED (--allow-private)")
     server = ProxyServer(args.host, args.port, args.timeout, ports,
-                         args.tunnel_idle, args.max_clients)
+                         args.tunnel_idle, args.max_clients,
+                         blocklist=blocklist, allow_private=args.allow_private)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

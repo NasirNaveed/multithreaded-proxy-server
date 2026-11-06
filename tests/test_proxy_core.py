@@ -63,7 +63,7 @@ class ProxyCoreTests(unittest.TestCase):
         cls.echo.daemon_threads = True
         threading.Thread(target=cls.echo.serve_forever, daemon=True).start()
         cls.echo_port = cls.echo.server_address[1]
-        cls.proxy = ProxyServer("127.0.0.1", 0, timeout=0.5,
+        cls.proxy = ProxyServer("127.0.0.1", 0, allow_private=True, timeout=0.5,
                                 connect_ports={cls.echo_port})
         cls.proxy.start()
         threading.Thread(target=cls.proxy.serve_forever, daemon=True).start()
@@ -135,7 +135,7 @@ class ProxyCoreTests(unittest.TestCase):
         probe.bind(("127.0.0.1", 0))
         free_port = probe.getsockname()[1]
         probe.close()
-        proxy = ProxyServer("127.0.0.1", 0, timeout=5.0)
+        proxy = ProxyServer("127.0.0.1", 0, allow_private=True, timeout=5.0)
         proxy.start()
         threading.Thread(target=proxy.serve_forever, daemon=True).start()
         try:
@@ -211,7 +211,7 @@ class ProxyCoreTests(unittest.TestCase):
         probe.bind(("127.0.0.1", 0))
         free_port = probe.getsockname()[1]
         probe.close()
-        proxy = ProxyServer("127.0.0.1", 0, timeout=5.0,
+        proxy = ProxyServer("127.0.0.1", 0, allow_private=True, timeout=5.0,
                             connect_ports={free_port})
         proxy.start()
         threading.Thread(target=proxy.serve_forever, daemon=True).start()

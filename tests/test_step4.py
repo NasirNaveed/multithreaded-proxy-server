@@ -113,7 +113,7 @@ class ProxyBehaviourTests(unittest.TestCase):
     def make_proxy(self, **options):
         options.setdefault("timeout", 2.0)
         options.setdefault("connect_ports", {self.echo_port})
-        proxy = ProxyServer("127.0.0.1", 0, **options)
+        proxy = ProxyServer("127.0.0.1", 0, allow_private=True, **options)
         proxy.start()
         threading.Thread(target=proxy.serve_forever, daemon=True).start()
         self.addCleanup(proxy.shutdown)

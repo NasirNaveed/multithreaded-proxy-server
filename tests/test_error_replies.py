@@ -13,7 +13,7 @@ from mtproxy.proxy import ProxyServer
 
 class ErrorReplyTests(unittest.TestCase):
     def setUp(self):
-        self.proxy = ProxyServer("127.0.0.1", 0, timeout=2.0)
+        self.proxy = ProxyServer("127.0.0.1", 0, allow_private=True, timeout=2.0)
         self.proxy.start()
         threading.Thread(target=self.proxy.serve_forever, daemon=True).start()
         self.addCleanup(self.proxy.shutdown)
