@@ -31,7 +31,7 @@ class Stats:
         with self._lock:
             self.rejected += 1
 
-    def record(self, kind, target, status, up, down, client):
+    def record(self, kind, target, status, up, down, client, cache=""):
         with self._lock:
             self.total += 1
             self.bytes_up += up
@@ -42,7 +42,8 @@ class Stats:
             self.events.append({"time": time.strftime("%H:%M:%S"),
                                 "client": client, "kind": kind,
                                 "target": target, "status": status,
-                                "up": up, "down": down})
+                                "up": up, "down": down,
+                                "cache": cache})
 
     def snapshot(self, events=50):
         with self._lock:

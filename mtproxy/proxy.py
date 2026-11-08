@@ -10,6 +10,8 @@ from logging.handlers import RotatingFileHandler
 from urllib.parse import urlsplit
 
 from mtproxy.blocklist import Blocklist
+from mtproxy.cache import (ResponseCache, add_hit_headers, cache_key,
+                           response_ttl)
 from mtproxy.guard import is_public, resolve
 from mtproxy.stats import Stats
 
@@ -190,7 +192,7 @@ class ProxyServer:
     def __init__(self, host="127.0.0.1", port=8080, timeout=10.0,
                  connect_ports=(443,), tunnel_idle=120.0,
                  max_clients=200, stats=None, blocklist=None,
-                 allow_private=False):
+                 allow_private=False, cache=None):
         self.host = host
         self.port = port
         self.timeout = timeout
@@ -200,6 +202,7 @@ class ProxyServer:
         self.stats = stats or Stats()
         self.blocklist = blocklist or Blocklist()
         self.allow_private = allow_private
+        self.cache = cache or ResponseCache()
         self._slots = threading.BoundedSemaphore(max_clients)
         self._reject_slots = threading.BoundedSemaphore(50)
         self._sock = None
@@ -283,12 +286,13 @@ class ProxyServer:
                 host, port, path = split_target(target)
                 shown = f"{host}:{port}{path}"
                 body = read_body(client, headers, rest)
-                status, down = self._forward(client, method, host, port,
-                                             path, headers, body)
-                log.info("%s %s http://%s:%s%s -> %s",
-                         addr[0], method, host, port, path, status)
+                status, down, state = self._forward(client, method, host,
+                                                    port, path, headers, body)
+                log.info("%s %s http://%s:%s%s -> %s%s",
+                         addr[0], method, host, port, path, status,
+                         f" [cache {state}]" if state else "")
                 self.stats.record(kind, shown, status, len(body), down,
-                                  addr[0])
+                                  addr[0], state)
             except HttpError as err:
                 log.warning("%s -> %s %s", addr[0], err.status, err.message)
                 self.stats.record(kind, shown, err.status, 0, 0, addr[0])
@@ -357,6 +361,15 @@ class ProxyServer:
         return count[client], count[origin]
 
     def _forward(self, client, method, host, port, path, headers, body):
+        key = None
+        if self.cache.enabled:
+            key = cache_key(method, host, port, path, headers)
+        if key is not None:
+            hit = self.cache.get(key)
+            if hit is not None:
+                data = add_hit_headers(hit[0], hit[1])
+                client.sendall(data)
+                return 200, len(data), "HIT"
         origin = self._open_origin(host, port)
         with origin:
             origin.settimeout(self.timeout)
@@ -364,6 +377,8 @@ class ProxyServer:
                                          headers, body))
             status = None
             down = 0
+            keep = bytearray() if key is not None else None
+            complete = True
             try:
                 while True:
                     chunk = origin.recv(BUF)
@@ -373,13 +388,22 @@ class ProxyServer:
                         status = parse_status(chunk)
                     client.sendall(chunk)
                     down += len(chunk)
+                    if keep is not None:
+                        keep += chunk
+                        if len(keep) > self.cache.max_entry_bytes:
+                            keep = None
             except TimeoutError:
+                complete = False
                 if status is None:
                     raise HttpError(504, f"{host}:{port} did not answer in time")
             if status is None:
                 raise HttpError(502, "The server closed the connection "
                                      "without a response")
-            return status, down
+            if key is not None and complete and keep is not None:
+                ttl = response_ttl(bytes(keep), self.cache.default_ttl)
+                if ttl:
+                    self.cache.put(key, bytes(keep), ttl)
+            return status, down, "MISS" if key is not None else ""
 
 
 def main():
@@ -399,6 +423,11 @@ def main():
                         help="text file with one blocked site per line")
     parser.add_argument("--allow-private", action="store_true",
                         help="allow private/local addresses (risky)")
+    parser.add_argument("--cache-size", type=int, default=100,
+                        help="most cached responses (0 turns the cache off)")
+    parser.add_argument("--cache-ttl", type=int, default=0,
+                        help="seconds to keep responses that do not say "
+                             "max-age (0 = only cache when the site allows)")
     args = parser.parse_args()
     setup_logging(args.log_file)
     if args.host not in ("127.0.0.1", "localhost", "::1"):
@@ -415,7 +444,9 @@ def main():
         log.warning("Private and local addresses are ALLOWED (--allow-private)")
     server = ProxyServer(args.host, args.port, args.timeout, ports,
                          args.tunnel_idle, args.max_clients,
-                         blocklist=blocklist, allow_private=args.allow_private)
+                         blocklist=blocklist, allow_private=args.allow_private,
+                         cache=ResponseCache(args.cache_size,
+                                             default_ttl=args.cache_ttl))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
