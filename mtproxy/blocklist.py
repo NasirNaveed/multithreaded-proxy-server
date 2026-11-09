@@ -1,6 +1,10 @@
 """Blocked host names. Blocking example.com also blocks www.example.com."""
 import ipaddress
+import os
+import re
 import threading
+
+NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
 
 
 def clean(name):
@@ -13,6 +17,12 @@ def is_ip(text):
         return True
     except ValueError:
         return False
+
+
+def valid_name(name):
+    """True for a plain host name or IP address (no spaces, slashes, markup)."""
+    name = clean(name)
+    return (bool(NAME_RE.match(name)) and ".." not in name) or is_ip(name)
 
 
 class Blocklist:
@@ -30,6 +40,17 @@ class Blocklist:
                 if line:
                     names.append(line)
         return cls(names)
+
+    def save(self, path):
+        """Write the list to a file (comments in an older file are lost)."""
+        names = self.names()
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        temp = path + ".tmp"
+        with open(temp, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("# mtproxy blocklist: one site per line\n")
+            for name in names:
+                handle.write(name + "\n")
+        os.replace(temp, path)
 
     def add(self, name):
         with self._lock:

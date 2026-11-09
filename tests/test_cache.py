@@ -215,6 +215,7 @@ class CacheProxyTests(unittest.TestCase):
         return proxy
 
     def fetch(self, proxy, path, method="GET", headers=None, body=None):
+        before = proxy.stats.snapshot()["total_requests"]
         conn = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=5)
         conn.request(method, self.base + path, body=body,
                      headers=headers or {})
@@ -222,6 +223,9 @@ class CacheProxyTests(unittest.TestCase):
         data = resp.read()
         info = (resp.status, resp.getheader("X-Cache"), resp.getheader("Age"))
         conn.close()
+        # The proxy stores a response after sending it. Wait until it has
+        # finished, so the next request in a test can find the cache entry.
+        wait_for(lambda: proxy.stats.snapshot()["total_requests"] > before)
         return data, info
 
     def test_second_request_is_served_from_the_cache(self):
