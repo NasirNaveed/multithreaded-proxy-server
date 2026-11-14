@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="mtp-token" content="__TOKEN__">
+  <title>mtproxy dashboard</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <div>
+        <h1><span class="mark">&lt;/&gt;</span> mtproxy <span class="grad">dashboard</span></h1>
+        <p class="sub" id="config-line">Connecting...</p>
+      </div>
+      <div class="top-right">
+        <span class="chip">Uptime <b id="v-uptime">-</b></span>
+        <span class="state" id="state"><i class="dot"></i><span id="state-text">Connecting</span></span>
+        <button class="btn ghost" id="pause" type="button">Pause</button>
+      </div>
+    </header>
+
+    <section class="cards" aria-label="Summary">
+      <div class="card"><span class="label">Active now</span><strong id="v-active">0</strong><small id="s-active">&nbsp;</small></div>
+      <div class="card"><span class="label">Total requests</span><strong id="v-total">0</strong><small id="s-total">&nbsp;</small></div>
+      <div class="card"><span class="label">Downloaded</span><strong id="v-down">0 B</strong><small>sent to clients</small></div>
+      <div class="card"><span class="label">Uploaded</span><strong id="v-up">0 B</strong><small>sent to sites</small></div>
+      <div class="card"><span class="label">Cache hits</span><strong id="v-hits">0</strong><small id="s-hits">&nbsp;</small></div>
+      <div class="card"><span class="label">Cached responses</span><strong id="v-entries">0</strong><small id="s-entries">&nbsp;</small></div>
+      <div class="card warn"><span class="label">Blocked (403)</span><strong id="v-blocked">0</strong><small>blocklist, private, ports</small></div>
+      <div class="card bad"><span class="label">Rejected (503)</span><strong id="v-rejected">0</strong><small>proxy was full</small></div>
+    </section>
+
+    <section class="cols">
+      <div class="panel">
+        <h2>Recent requests</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Time</th><th>Client</th><th>Type</th><th>Site</th><th>Status</th><th>Cache</th><th class="num">Down</th></tr>
+            </thead>
+            <tbody id="req-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="side">
+        <div class="panel">
+          <h2>Status codes</h2>
+          <div id="status-list" class="bars"></div>
+        </div>
+
+        <div class="panel">
+          <h2>Blocklist</h2>
+          <form id="block-form" class="row" autocomplete="off">
+            <input id="block-name" type="text" placeholder="example.com" maxlength="253" spellcheck="false" aria-label="Site to block">
+            <button class="btn" type="submit">Block</button>
+          </form>
+          <p class="note" id="block-note">Blocking a site also blocks its subdomains.</p>
+          <ul id="block-list" class="list"></ul>
+        </div>
+
+        <div class="panel">
+          <h2>Cache</h2>
+          <p class="note" id="cache-line">&nbsp;</p>
+          <button class="btn ghost" id="clear-cache" type="button">Clear cache</button>
+        </div>
+      </div>
+    </section>
+
+    <footer>Only plain http:// pages can be cached. HTTPS goes through as a blind tunnel, so only the site name is visible here.</footer>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
