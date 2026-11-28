@@ -36,6 +36,9 @@ def make_parser():
                         help="port of the web dashboard (127.0.0.1 only)")
     parser.add_argument("--no-dashboard", action="store_true",
                         help="do not start the web dashboard")
+    parser.add_argument("--log-queries", action="store_true",
+                        help="also log the ?query part of URLs (it may hold "
+                             "tokens or passwords)")
     return parser
 
 
@@ -57,6 +60,7 @@ def main(argv=None):
     server = ProxyServer(args.host, args.port, args.timeout, ports,
                          args.tunnel_idle, args.max_clients,
                          blocklist=blocklist, allow_private=args.allow_private,
+                         log_queries=args.log_queries,
                          cache=ResponseCache(args.cache_size,
                                              default_ttl=args.cache_ttl))
     dashboard = None

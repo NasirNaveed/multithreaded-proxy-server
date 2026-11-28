@@ -12,6 +12,7 @@ from mtproxy.blocklist import Blocklist
 from mtproxy.cache import (ResponseCache, add_hit_headers, cache_key,
                            response_ttl)
 from mtproxy.guard import is_public, resolve
+from mtproxy.privacy import safe_target
 from mtproxy.stats import Stats
 
 log = logging.getLogger("mtproxy")
@@ -191,7 +192,7 @@ class ProxyServer:
     def __init__(self, host="127.0.0.1", port=8080, timeout=10.0,
                  connect_ports=(443,), tunnel_idle=120.0,
                  max_clients=200, stats=None, blocklist=None,
-                 allow_private=False, cache=None):
+                 allow_private=False, cache=None, log_queries=False):
         self.host = host
         self.port = port
         self.timeout = timeout
@@ -202,6 +203,7 @@ class ProxyServer:
         self.blocklist = blocklist or Blocklist()
         self.allow_private = allow_private
         self.cache = cache or ResponseCache()
+        self.log_queries = log_queries
         self._slots = threading.BoundedSemaphore(max_clients)
         self._reject_slots = threading.BoundedSemaphore(50)
         self._sock = None
@@ -272,7 +274,7 @@ class ProxyServer:
                 if data is None:
                     return
                 method, target, _version, headers, rest = parse_head(data)
-                shown = target
+                shown = safe_target(target, self.log_queries)
                 if method == "CONNECT":
                     kind = "HTTPS"
                     host, port, up, down = self._connect(client, target, rest)
@@ -283,12 +285,13 @@ class ProxyServer:
                                       up, down, addr[0])
                     return
                 host, port, path = split_target(target)
-                shown = f"{host}:{port}{path}"
+                shown_path = safe_target(path, self.log_queries)
+                shown = f"{host}:{port}{shown_path}"
                 body = read_body(client, headers, rest)
                 status, down, state = self._forward(client, method, host,
                                                     port, path, headers, body)
                 log.info("%s %s http://%s:%s%s -> %s%s",
-                         addr[0], method, host, port, path, status,
+                         addr[0], method, host, port, shown_path, status,
                          f" [cache {state}]" if state else "")
                 self.stats.record(kind, shown, status, len(body), down,
                                   addr[0], state)
