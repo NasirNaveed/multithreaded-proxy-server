@@ -7,3 +7,5 @@ venv/
 .vscode/
 .idea/
 evidence/
+blocklist.txt
+*.tmp
